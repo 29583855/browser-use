@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -689,16 +690,53 @@ class AgentHistoryList(BaseModel, Generic[AgentStructuredOutput]):
 
 	@classmethod
 	def load_from_dict(cls, data: dict[str, Any], output_model: type[AgentOutput]) -> AgentHistoryList:
-		# loop through history and validate output_model actions to enrich with custom actions
-		for h in data['history']:
-			if h['model_output']:
-				if isinstance(h['model_output'], dict):
-					h['model_output'] = output_model.model_validate(h['model_output'])
+		# Deep copy to avoid mutating the caller's nested data structures.
+		# A shallow copy of `data` alone is insufficient because history items
+		# and their nested `state` dicts are still shared references.
+		data = copy.deepcopy(data)
+
+		# Handle missing/None history gracefully
+		history_data = data.get('history')
+		if history_data is None:
+			data['history'] = []
+		elif not isinstance(history_data, list):
+			# history field exists but is not a list (e.g., a string, number, etc.)
+			data['history'] = []
+
+		# Rebuild history with only valid dict items, properly normalized
+		validated_history: list[dict[str, Any]] = []
+		for h in data.get('history', []):
+			# Skip if h is not a dict (e.g., None, string, list, etc.)
+			if not isinstance(h, dict):
+				continue
+
+			# Handle model_output: normalize to None if missing, empty, or invalid
+			# Catch ValidationError and other exceptions to prevent crashes
+			model_output = h.get('model_output')
+			if model_output:
+				if isinstance(model_output, dict):
+					try:
+						h['model_output'] = output_model.model_validate(model_output)
+					except (ValidationError, TypeError, AttributeError) as e:
+						# Normalize to None if validation fails or object lacks required methods
+						logger.debug(f"Failed to validate model_output: {e}")
+						h['model_output'] = None
 				else:
 					h['model_output'] = None
-			if 'interacted_element' not in h['state']:
-				h['state']['interacted_element'] = None
+			else:
+				h['model_output'] = None
 
+			# Handle state: normalize to empty dict if missing, None, or not a dict
+			h['state'] = h.get('state') or {}
+			if not isinstance(h['state'], dict):
+				h['state'] = {}
+			state = h['state']
+			if 'interacted_element' not in state:
+				state['interacted_element'] = []
+
+			validated_history.append(h)
+
+		data['history'] = validated_history
 		history = cls.model_validate(data)
 		return history
 
@@ -727,7 +765,7 @@ class AgentHistoryList(BaseModel, Generic[AgentStructuredOutput]):
 
 	def final_result(self) -> None | str:
 		"""Final result from history"""
-		if self.history and self.history[-1].result[-1].extracted_content:
+		if self.history and self.history[-1].result and self.history[-1].result[-1].extracted_content:
 			return self.history[-1].result[-1].extracted_content
 		return None
 
